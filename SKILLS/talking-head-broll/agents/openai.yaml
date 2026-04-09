@@ -1,0 +1,4 @@
+interface:
+  display_name: "口播视频 B-roll"
+  short_description: "为口播视频规划并插入节奏合理的 B-roll"
+  default_prompt: "依据文稿和时间线为口播视频规划 B-roll 插入点，避免遮挡关键口型与核心观点句。"

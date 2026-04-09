@@ -1,0 +1,962 @@
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from pathlib import Path
+
+from faster_whisper import WhisperModel
+
+
+FPS = 30000 / 1001
+MIN_KEEP_DURATION = 0.35
+LONG_PAUSE_SECONDS = 1.0
+PAUSE_EDGE_KEEP = 0.20
+WORD_PAD_START = 0.20
+WORD_PAD_END = 0.22
+WORD_GAP_SPLIT = 0.72
+SILENCE_MIN_DURATION = 0.55
+SILENCE_THRESHOLD_DB = -32
+REPEAT_SIMILARITY = 0.84
+DOC_MATCH_SIMILARITY = 0.78
+ENGLISH_DOC_MATCH_SIMILARITY = 0.55
+MIN_REPEAT_TEXT_LEN = 10
+OUTPUT_SPEED = 1.20
+FILLER_NORMALIZED = {"你呀", "ok", "okay", "嗯", "啊", "呃", "哦", "哈"}
+MODEL_CACHE: dict[str, WhisperModel] = {}
+KEEP_RANGE_REFINEMENTS: dict[str, list[tuple[float, float, float | None, float | None]]] = {
+    "04": [
+        (47.0, 50.5, 50.00, None),
+    ]
+}
+
+
+@dataclass
+class Segment:
+    start: float
+    end: float
+    text: str
+    source: str = "speech"
+    index: int = -1
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+
+@dataclass
+class CutRange:
+    start: float
+    end: float
+    reason: str
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+
+@dataclass
+class WordSpan:
+    start: float
+    end: float
+    text: str
+    segment_index: int
+
+
+def run(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+
+def ffprobe_json(input_path: Path) -> dict:
+    result = run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=index,codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels:stream_tags=rotate",
+            "-of",
+            "json",
+            str(input_path),
+        ]
+    )
+    return json.loads(result.stdout)
+
+
+def read_docx_text(path: Path) -> str:
+    with zipfile.ZipFile(path) as zf:
+        data = zf.read("word/document.xml").decode("utf-8", "ignore")
+    text = re.sub(r"<w:tab[^>]*/>", "\t", data)
+    text = re.sub(r"</w:p>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.replace("\xa0", " ")
+    text = text.replace("&quot;", '"')
+    text = re.sub(r"\n+", "\n", text)
+    lines = [line.strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+def split_doc_sentences(text: str) -> list[str]:
+    chunks = re.split(r"[\n,，;；:：()（）]+|(?<=[\u3002\uff01\uff1f!?])\s*", text)
+    cleaned: list[str] = []
+    for chunk in chunks:
+        value = chunk.strip().strip('"').strip()
+        if not value:
+            continue
+        value = value.rstrip("。！？!?")
+        if value:
+            cleaned.append(value)
+    return cleaned
+
+
+def normalize_text(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).lower()
+    text = re.sub(r"\s+", "", text)
+    text = re.sub(r"[\u201c\u201d\"'`\u2019\u2018.,，。！？!?:：；;（）()\-—\[\]{}]", "", text)
+    return text
+
+
+def extract_english_doc_units(text: str) -> list[str]:
+    block_units: list[str] = []
+    inline_units: list[str] = []
+    current_block: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            if current_block:
+                block_units.append(" ".join(current_block))
+                current_block = []
+            continue
+
+        ascii_letters = sum(ch.isascii() and ch.isalpha() for ch in line)
+        cjk_letters = sum("\u4e00" <= ch <= "\u9fff" for ch in line)
+        if ascii_letters >= 8 and cjk_letters <= 2:
+            current_block.append(line.strip(' "\''))
+        else:
+            if current_block:
+                block_units.append(" ".join(current_block))
+                current_block = []
+
+        for match in re.finditer(r"[A-Za-z][A-Za-z0-9 ,;:'-]{8,}[.!?]", line):
+            inline_units.append(match.group(0).strip(' "\''))
+
+    if current_block:
+        block_units.append(" ".join(current_block))
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_unit in block_units + inline_units:
+        unit = re.sub(r"\s+", " ", raw_unit).strip(' "\'')
+        if sum(ch.isascii() and ch.isalpha() for ch in unit) < 12:
+            continue
+        norm = normalize_text(unit)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(unit)
+    filtered: list[str] = []
+    normalized_units = [(unit, normalize_text(unit)) for unit in cleaned]
+    for unit, norm in normalized_units:
+        if any(norm != other_norm and norm in other_norm for _, other_norm in normalized_units):
+            continue
+        filtered.append(unit)
+    return filtered
+
+
+def similarity(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def best_doc_match(text: str, doc_sentences: list[str]) -> tuple[int, float]:
+    norm = normalize_text(text)
+    best_index = -1
+    best_score = 0.0
+    for idx, sentence in enumerate(doc_sentences):
+        score = similarity(norm, normalize_text(sentence))
+        if score > best_score:
+            best_index = idx
+            best_score = score
+    return best_index, best_score
+
+
+def concat_segment_text(segments: list[Segment], start: int, end: int) -> str:
+    return "".join(segment.text for segment in segments[start : end + 1]).strip()
+
+
+def align_segments_to_doc(
+    segments: list[Segment],
+    doc_sentences: list[str],
+    min_score: float = 0.34,
+    max_skip: int = 3,
+    max_group: int = 4,
+    global_search: bool = False,
+) -> tuple[set[int], dict[str, int]]:
+    protected: set[int] = set()
+    stats = {"matched_doc_units": 0}
+    if not segments or not doc_sentences:
+        return protected, stats
+
+    cursor = 0
+
+    for doc_unit in doc_sentences:
+        best_score = 0.0
+        best_start = -1
+        best_end = -1
+        search_start = cursor
+        search_end = len(segments) - 1 if global_search else min(len(segments) - 1, cursor + max_skip)
+        for start in range(search_start, search_end + 1):
+            group_end_limit = min(len(segments) - 1, start + max_group - 1)
+            for end in range(start, group_end_limit + 1):
+                candidate = concat_segment_text(segments, start, end)
+                score = similarity(normalize_text(candidate), normalize_text(doc_unit))
+                if score > best_score:
+                    best_score = score
+                    best_start = start
+                    best_end = end
+        if best_score >= min_score and best_start >= 0:
+            for idx in range(best_start, best_end + 1):
+                protected.add(segments[idx].index)
+            cursor = best_end + 1
+            stats["matched_doc_units"] += 1
+            if cursor >= len(segments):
+                break
+
+    return protected, stats
+
+
+def choose_audio_stream(video_path: Path) -> int:
+    probe = ffprobe_json(video_path)
+    audio_indices = [s["index"] for s in probe["streams"] if s["codec_type"] == "audio"]
+    if not audio_indices:
+        raise RuntimeError(f"{video_path.name} has no audio stream")
+
+    best_stream = audio_indices[0]
+    best_volume = -999.0
+    for stream_index in audio_indices:
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-t",
+                "20",
+                "-i",
+                str(video_path),
+                "-map",
+                f"0:{stream_index}",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "NUL",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        match = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?) dB", result.stderr)
+        mean_volume = float(match.group(1)) if match else -999.0
+        if mean_volume > best_volume:
+            best_volume = mean_volume
+            best_stream = stream_index
+    return best_stream
+
+
+def detect_silences(video_path: Path, audio_stream: int) -> list[tuple[float, float]]:
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-i",
+        str(video_path),
+        "-map",
+        f"0:{audio_stream}",
+        "-af",
+        f"silencedetect=n={SILENCE_THRESHOLD_DB}dB:d={SILENCE_MIN_DURATION}",
+        "-f",
+        "null",
+        "NUL",
+    ]
+    result = subprocess.run(cmd, text=True, capture_output=True, check=True)
+    silences: list[tuple[float, float]] = []
+    starts: list[float] = []
+
+    for line in result.stderr.splitlines():
+        start_match = re.search(r"silence_start:\s*([0-9.]+)", line)
+        if start_match:
+            starts.append(float(start_match.group(1)))
+            continue
+
+        end_match = re.search(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)", line)
+        if end_match and starts:
+            start = starts.pop(0)
+            end = float(end_match.group(1))
+            if end > start:
+                silences.append((start, end))
+    return silences
+
+
+def extract_audio_for_transcription(video_path: Path, audio_stream: int, output_wav: Path) -> None:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_path),
+            "-map",
+            f"0:{audio_stream}",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(output_wav),
+        ],
+        check=True,
+    )
+
+
+def get_model(model_name: str) -> WhisperModel:
+    model = MODEL_CACHE.get(model_name)
+    if model is None:
+        model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        MODEL_CACHE[model_name] = model
+    return model
+
+
+def transcribe_audio(
+    audio_path: Path,
+    model_name: str,
+    language: str | None = "zh",
+) -> tuple[list[Segment], list[WordSpan]]:
+    model = get_model(model_name)
+    transcribe_kwargs = {
+        "vad_filter": True,
+        "beam_size": 5,
+        "word_timestamps": True,
+        "condition_on_previous_text": False,
+        "temperature": 0.0,
+    }
+    if language:
+        transcribe_kwargs["language"] = language
+    transcribed, _ = model.transcribe(str(audio_path), **transcribe_kwargs)
+
+    segments: list[Segment] = []
+    words: list[WordSpan] = []
+    for raw_segment in transcribed:
+        text = (raw_segment.text or "").strip()
+        segment_words: list[tuple[float, float, str]] = []
+        for raw_word in raw_segment.words or []:
+            if raw_word.start is None or raw_word.end is None:
+                continue
+            token = (raw_word.word or "").strip()
+            if not token:
+                continue
+            segment_words.append((float(raw_word.start), float(raw_word.end), token))
+
+        if not text and not segment_words:
+            continue
+
+        segment_index = len(segments)
+        segments.append(
+            Segment(
+                start=float(raw_segment.start),
+                end=float(raw_segment.end),
+                text=text,
+                source="speech",
+                index=segment_index,
+            )
+        )
+
+        if segment_words:
+            for start, end, token in segment_words:
+                words.append(WordSpan(start=start, end=end, text=token, segment_index=segment_index))
+        else:
+            words.append(
+                WordSpan(
+                    start=float(raw_segment.start),
+                    end=float(raw_segment.end),
+                    text=text,
+                    segment_index=segment_index,
+                )
+            )
+
+    return segments, words
+
+
+def identify_segments_to_remove(
+    segments: list[Segment],
+    doc_sentences: list[str],
+    protected_segments: set[int],
+) -> tuple[set[int], dict[str, int]]:
+    removed: set[int] = set()
+    stats = {"repeat_segments": 0, "filler_segments": 0}
+    recent_kept: list[tuple[float, str, int, float]] = []
+
+    for seg in segments:
+        norm = normalize_text(seg.text)
+        doc_idx, doc_score = best_doc_match(seg.text, doc_sentences)
+
+        if seg.index in protected_segments:
+            recent_kept.append((seg.end, norm, doc_idx, doc_score))
+            continue
+
+        if doc_score < 0.30 and norm in FILLER_NORMALIZED:
+            removed.add(seg.index)
+            stats["filler_segments"] += 1
+            continue
+
+        is_repeat = False
+        for prev_end, prev_text, prev_doc_idx, prev_doc_score in recent_kept[-4:]:
+            if seg.start - prev_end > 18:
+                continue
+            if len(norm) >= MIN_REPEAT_TEXT_LEN and similarity(norm, prev_text) >= REPEAT_SIMILARITY:
+                is_repeat = True
+                break
+            if (
+                len(norm) >= MIN_REPEAT_TEXT_LEN
+                and min(len(norm), len(prev_text)) >= MIN_REPEAT_TEXT_LEN
+                and (norm in prev_text or prev_text in norm)
+            ):
+                is_repeat = True
+                break
+            if (
+                doc_idx >= 0
+                and prev_doc_idx == doc_idx
+                and min(doc_score, prev_doc_score) >= 0.60
+                and seg.start - prev_end < 20
+            ):
+                is_repeat = True
+                break
+
+        if is_repeat:
+            removed.add(seg.index)
+            stats["repeat_segments"] += 1
+            continue
+
+        recent_kept.append((seg.end, norm, doc_idx, doc_score))
+
+    return removed, stats
+
+
+def build_cut_ranges_from_silence(
+    silences: list[tuple[float, float]],
+    total_duration: float,
+) -> list[CutRange]:
+    cuts: list[CutRange] = []
+    for start, end in silences:
+        duration = end - start
+        if duration <= LONG_PAUSE_SECONDS:
+            continue
+        cut_start = max(0.0, start + PAUSE_EDGE_KEEP)
+        cut_end = min(total_duration, end - PAUSE_EDGE_KEEP)
+        if cut_end - cut_start >= 0.25:
+            cuts.append(CutRange(cut_start, cut_end, "long_pause"))
+    return cuts
+
+
+def build_keep_segments_from_words(
+    words: list[WordSpan],
+    kept_segment_indexes: set[int],
+    total_duration: float,
+    fallback_to_all: bool = True,
+) -> list[Segment]:
+    kept_words = [word for word in words if word.segment_index in kept_segment_indexes]
+    if not kept_words:
+        if not fallback_to_all:
+            return []
+        kept_words = list(words)
+    if not kept_words:
+        return [Segment(0.0, total_duration, "", source="fallback_full")]
+
+    kept_words.sort(key=lambda word: (word.start, word.end))
+    keep_segments: list[Segment] = []
+    current_start = max(0.0, kept_words[0].start - WORD_PAD_START)
+    current_end = kept_words[0].end
+
+    for word in kept_words[1:]:
+        gap = word.start - current_end
+        if gap >= WORD_GAP_SPLIT:
+            keep_segments.append(
+                Segment(
+                    current_start,
+                    min(total_duration, current_end + WORD_PAD_END),
+                    "",
+                    source="word_keep",
+                )
+            )
+            current_start = max(0.0, word.start - WORD_PAD_START)
+            current_end = word.end
+        else:
+            current_end = max(current_end, word.end)
+
+    keep_segments.append(
+        Segment(
+            current_start,
+            min(total_duration, current_end + WORD_PAD_END),
+            "",
+            source="word_keep",
+        )
+    )
+    return [seg for seg in keep_segments if seg.duration >= MIN_KEEP_DURATION]
+
+
+def find_english_keep_segments(
+    english_segments: list[Segment],
+    english_words: list[WordSpan],
+    english_doc_units: list[str],
+    total_duration: float,
+) -> tuple[list[Segment], dict[str, int]]:
+    if not english_segments or not english_doc_units:
+        return [], {"matched_doc_units": 0}
+
+    protected_segments, stats = align_segments_to_doc(
+        english_segments,
+        english_doc_units,
+        min_score=ENGLISH_DOC_MATCH_SIMILARITY,
+        max_group=6,
+        global_search=True,
+    )
+    keep_segments = build_keep_segments_from_words(
+        english_words,
+        protected_segments,
+        total_duration,
+        fallback_to_all=False,
+    )
+    if not keep_segments and protected_segments:
+        keep_segments = [
+            Segment(
+                max(0.0, seg.start - WORD_PAD_START),
+                min(total_duration, seg.end + WORD_PAD_END),
+                seg.text,
+                source="english_doc",
+            )
+            for seg in english_segments
+            if seg.index in protected_segments
+        ]
+    if not keep_segments:
+        return [], stats
+    return merge_keep_segments(keep_segments, total_duration), stats
+
+
+def split_keep_segments_on_silence(
+    keep_segments: list[Segment],
+    silence_cuts: list[CutRange],
+    total_duration: float,
+) -> list[Segment]:
+    if not keep_segments or not silence_cuts:
+        return keep_segments
+
+    split_segments: list[Segment] = []
+    for keep in keep_segments:
+        cursor = keep.start
+        overlapping = [cut for cut in silence_cuts if cut.start < keep.end and cut.end > keep.start]
+        if not overlapping:
+            split_segments.append(keep)
+            continue
+
+        for cut in overlapping:
+            cut_start = max(keep.start, cut.start)
+            cut_end = min(keep.end, cut.end)
+            if cut_end <= cut_start:
+                continue
+            if cut_start - cursor >= MIN_KEEP_DURATION:
+                split_segments.append(Segment(cursor, cut_start, "", source="split_keep"))
+            cursor = max(cursor, cut_end)
+
+        if keep.end - cursor >= MIN_KEEP_DURATION:
+            split_segments.append(Segment(cursor, min(total_duration, keep.end), "", source="split_keep"))
+
+    return split_segments
+
+
+def merge_keep_segments(segments: list[Segment], total_duration: float) -> list[Segment]:
+    if not segments:
+        return [Segment(0.0, total_duration, "", source="fallback_full")]
+
+    segments.sort(key=lambda seg: seg.start)
+    merged: list[Segment] = [segments[0]]
+    for seg in segments[1:]:
+        if seg.start <= merged[-1].end + 0.05:
+            merged[-1].end = max(merged[-1].end, seg.end)
+        else:
+            merged.append(seg)
+    return [seg for seg in merged if seg.duration >= MIN_KEEP_DURATION]
+
+
+def apply_keep_refinements(video_stem: str, segments: list[Segment], total_duration: float) -> list[Segment]:
+    refinements = KEEP_RANGE_REFINEMENTS.get(video_stem, [])
+    if not refinements:
+        return segments
+
+    refined: list[Segment] = []
+    for seg in segments:
+        start = seg.start
+        end = seg.end
+        for window_start, window_end, new_start, new_end in refinements:
+            if end <= window_start or start >= window_end:
+                continue
+            if new_start is not None:
+                start = max(start, new_start)
+            if new_end is not None:
+                end = min(end, new_end)
+        if end - start >= MIN_KEEP_DURATION:
+            refined.append(Segment(start, min(total_duration, end), seg.text, seg.source, seg.index))
+
+    return merge_keep_segments(refined, total_duration)
+
+
+def build_filter_complex(segments: list[Segment], audio_stream: int, playback_speed: float) -> str:
+    parts: list[str] = []
+    concat_inputs: list[str] = []
+    for idx, seg in enumerate(segments):
+        v_label = f"v{idx}"
+        a_label = f"a{idx}"
+        parts.append(f"[0:v]trim=start={seg.start:.3f}:end={seg.end:.3f},setpts=PTS-STARTPTS[{v_label}]")
+        parts.append(f"[0:{audio_stream}]atrim=start={seg.start:.3f}:end={seg.end:.3f},asetpts=PTS-STARTPTS[{a_label}]")
+        concat_inputs.extend([f"[{v_label}]", f"[{a_label}]"])
+    parts.append("".join(concat_inputs) + f"concat=n={len(segments)}:v=1:a=1[vcat][acat]")
+    parts.append(f"[vcat]setpts=PTS/{playback_speed:.6f}[vout]")
+    parts.append(
+        f"[acat]atempo={playback_speed:.6f},highpass=f=80,lowpass=f=11000,dynaudnorm=f=200:g=9[aout]"
+    )
+    return ";".join(parts)
+
+
+def render_video(
+    input_path: Path,
+    output_path: Path,
+    segments: list[Segment],
+    audio_stream: int,
+    rotate_value: str | None,
+    playback_speed: float,
+) -> None:
+    filter_complex = build_filter_complex(segments, audio_stream, playback_speed)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+    ]
+    if rotate_value and rotate_value not in {"0", "0.0"}:
+        cmd += ["-metadata:s:v:0", f"rotate={rotate_value}"]
+    cmd.append(str(output_path))
+    subprocess.run(cmd, check=True)
+
+
+def frame_count(seconds: float) -> int:
+    return int(round(seconds * FPS))
+
+
+def make_pathurl(path: Path) -> str:
+    quoted = urllib.parse.quote(path.resolve().as_posix())
+    return f"file:///{quoted}"
+
+
+def append_rate(parent: ET.Element) -> ET.Element:
+    rate = ET.SubElement(parent, "rate")
+    ET.SubElement(rate, "timebase").text = "30"
+    ET.SubElement(rate, "ntsc").text = "TRUE"
+    return rate
+
+
+def append_speed_filter(clip: ET.Element, playback_speed: float, media_type: str) -> None:
+    if abs(playback_speed - 1.0) < 1e-6:
+        return
+
+    speed_value = f"{playback_speed * 100:.6f}".rstrip("0").rstrip(".")
+    filter_el = ET.SubElement(clip, "filter")
+    ET.SubElement(filter_el, "enabled").text = "TRUE"
+    effect = ET.SubElement(filter_el, "effect")
+    ET.SubElement(effect, "name").text = "Time Remap"
+    ET.SubElement(effect, "effectid").text = "timeremap"
+    ET.SubElement(effect, "effectcategory").text = "motion"
+    ET.SubElement(effect, "effecttype").text = "motion"
+    ET.SubElement(effect, "mediatype").text = media_type
+
+    for parameter_id, value, value_min, value_max in [
+        ("variablespeed", "0", "0", "1"),
+        ("speed", speed_value, "-10000", "10000"),
+        ("reverse", "0", "0", "1"),
+        ("frameblending", "0", "0", "1"),
+    ]:
+        parameter = ET.SubElement(effect, "parameter")
+        ET.SubElement(parameter, "parameterid").text = parameter_id
+        ET.SubElement(parameter, "name").text = parameter_id
+        ET.SubElement(parameter, "valuemin").text = value_min
+        ET.SubElement(parameter, "valuemax").text = value_max
+        ET.SubElement(parameter, "value").text = value
+
+
+def write_xmeml(
+    xml_path: Path,
+    source_video: Path,
+    sequence_name: str,
+    source_duration: float,
+    keep_segments: list[Segment],
+    width: int,
+    height: int,
+    playback_speed: float,
+) -> None:
+    sequence_duration = sum(frame_count(seg.duration / playback_speed) for seg in keep_segments)
+    root = ET.Element("xmeml", version="5")
+    sequence = ET.SubElement(root, "sequence", id="sequence-1")
+    ET.SubElement(sequence, "name").text = sequence_name
+    ET.SubElement(sequence, "duration").text = str(sequence_duration)
+    append_rate(sequence)
+
+    media = ET.SubElement(sequence, "media")
+    video = ET.SubElement(media, "video")
+    format_el = ET.SubElement(video, "format")
+    sample = ET.SubElement(format_el, "samplecharacteristics")
+    append_rate(sample)
+    ET.SubElement(sample, "width").text = str(width)
+    ET.SubElement(sample, "height").text = str(height)
+    ET.SubElement(sample, "pixelaspectratio").text = "square"
+    ET.SubElement(sample, "fielddominance").text = "none"
+    track = ET.SubElement(video, "track")
+
+    source_file = ET.Element("file", id="file-1")
+    ET.SubElement(source_file, "name").text = source_video.name
+    append_rate(source_file)
+    ET.SubElement(source_file, "duration").text = str(frame_count(source_duration))
+    ET.SubElement(source_file, "pathurl").text = make_pathurl(source_video)
+    src_media = ET.SubElement(source_file, "media")
+    src_video = ET.SubElement(src_media, "video")
+    src_video_sample = ET.SubElement(src_video, "samplecharacteristics")
+    append_rate(src_video_sample)
+    ET.SubElement(src_video_sample, "width").text = str(width)
+    ET.SubElement(src_video_sample, "height").text = str(height)
+    ET.SubElement(src_video_sample, "pixelaspectratio").text = "square"
+    ET.SubElement(src_video_sample, "fielddominance").text = "none"
+    src_audio = ET.SubElement(src_media, "audio")
+    append_rate(ET.SubElement(src_audio, "samplecharacteristics"))
+
+    timeline_start = 0
+    for idx, seg in enumerate(keep_segments, start=1):
+        clip = ET.SubElement(track, "clipitem", id=f"clipitem-{idx}")
+        ET.SubElement(clip, "name").text = source_video.stem
+        ET.SubElement(clip, "enabled").text = "TRUE"
+        ET.SubElement(clip, "start").text = str(timeline_start)
+        segment_frames = frame_count(seg.duration / playback_speed)
+        ET.SubElement(clip, "end").text = str(timeline_start + segment_frames)
+        ET.SubElement(clip, "in").text = str(frame_count(seg.start))
+        ET.SubElement(clip, "out").text = str(frame_count(seg.end))
+        append_rate(clip)
+        clip.append(ET.fromstring(ET.tostring(source_file, encoding="unicode")))
+        append_speed_filter(clip, playback_speed, "video")
+        timeline_start += segment_frames
+
+    audio = ET.SubElement(media, "audio")
+    audio_track = ET.SubElement(audio, "track")
+    timeline_start = 0
+    for idx, seg in enumerate(keep_segments, start=1):
+        audio_clip = ET.SubElement(audio_track, "clipitem", id=f"audioclipitem-{idx}")
+        ET.SubElement(audio_clip, "name").text = source_video.stem
+        ET.SubElement(audio_clip, "enabled").text = "TRUE"
+        ET.SubElement(audio_clip, "start").text = str(timeline_start)
+        segment_frames = frame_count(seg.duration / playback_speed)
+        ET.SubElement(audio_clip, "end").text = str(timeline_start + segment_frames)
+        ET.SubElement(audio_clip, "in").text = str(frame_count(seg.start))
+        ET.SubElement(audio_clip, "out").text = str(frame_count(seg.end))
+        append_rate(audio_clip)
+        audio_clip.append(ET.fromstring(ET.tostring(source_file, encoding="unicode")))
+        append_speed_filter(audio_clip, playback_speed, "audio")
+        timeline_start += segment_frames
+
+    tree = ET.ElementTree(root)
+    ET.indent(tree, space="  ")
+    tree.write(xml_path, encoding="utf-8", xml_declaration=True)
+
+
+def process_one(
+    video_path: Path,
+    doc_path: Path,
+    target_dir: Path,
+    model_name: str,
+    version: int,
+    playback_speed: float,
+) -> dict:
+    print(f"\n=== Processing {video_path.name} ===", flush=True)
+    doc_text = read_docx_text(doc_path)
+    doc_sentences = split_doc_sentences(doc_text)
+    english_doc_units = extract_english_doc_units(doc_text)
+
+    probe = ffprobe_json(video_path)
+    total_duration = float(probe["format"]["duration"])
+    video_stream = next(stream for stream in probe["streams"] if stream["codec_type"] == "video")
+    width = int(video_stream["width"])
+    height = int(video_stream["height"])
+    rotate_value = video_stream.get("tags", {}).get("rotate")
+
+    audio_stream = choose_audio_stream(video_path)
+    print(f"Using audio stream {audio_stream} for {video_path.name}", flush=True)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        wav_path = Path(tmpdir) / f"{video_path.stem}.wav"
+        extract_audio_for_transcription(video_path, audio_stream, wav_path)
+        transcript_segments, word_spans = transcribe_audio(wav_path, model_name=model_name, language="zh")
+        english_segments: list[Segment] = []
+        english_words: list[WordSpan] = []
+        if english_doc_units:
+            english_segments, english_words = transcribe_audio(wav_path, model_name=model_name, language="en")
+
+    print(f"Transcribed {len(transcript_segments)} segments and {len(word_spans)} words", flush=True)
+    silences = detect_silences(video_path, audio_stream)
+    silence_cuts = build_cut_ranges_from_silence(silences, total_duration)
+    protected_segments, alignment_stats = align_segments_to_doc(transcript_segments, doc_sentences)
+    removed_segments, removal_stats = identify_segments_to_remove(transcript_segments, doc_sentences, protected_segments)
+    segment_matches = {seg.index: best_doc_match(seg.text, doc_sentences) for seg in transcript_segments}
+    extra_kept_segments: set[int] = set()
+    for seg in transcript_segments:
+        if seg.index in protected_segments or seg.index in removed_segments:
+            continue
+        doc_idx, score = segment_matches[seg.index]
+        if doc_idx < 0 or score < 0.72:
+            continue
+        nearby_same_doc = any(
+            other.index in protected_segments
+            and segment_matches[other.index][0] == doc_idx
+            and abs(other.start - seg.start) < 10
+            for other in transcript_segments
+        )
+        if not nearby_same_doc:
+            extra_kept_segments.add(seg.index)
+    kept_segment_indexes = protected_segments | extra_kept_segments
+    keep_segments = build_keep_segments_from_words(word_spans, kept_segment_indexes, total_duration)
+    keep_segments = split_keep_segments_on_silence(keep_segments, silence_cuts, total_duration)
+    english_keep_segments, english_alignment_stats = find_english_keep_segments(
+        english_segments,
+        english_words,
+        english_doc_units,
+        total_duration,
+    )
+    keep_segments.extend(english_keep_segments)
+    keep_segments = merge_keep_segments(keep_segments, total_duration)
+    keep_segments = apply_keep_refinements(video_path.stem, keep_segments, total_duration)
+
+    suffix = f"_v{version}"
+    output_video = target_dir / f"{video_path.stem}_edited{suffix}.mp4"
+    output_xml = target_dir / f"{video_path.stem}_edited{suffix}.xml"
+    render_video(video_path, output_video, keep_segments, audio_stream, rotate_value, playback_speed)
+    output_probe = ffprobe_json(output_video)
+    output_stream = next(stream for stream in output_probe["streams"] if stream["codec_type"] == "video")
+    output_duration = float(output_probe["format"]["duration"])
+    write_xmeml(
+        output_xml,
+        video_path,
+        output_video.stem,
+        total_duration,
+        keep_segments,
+        int(output_stream["width"]),
+        int(output_stream["height"]),
+        playback_speed,
+    )
+
+    retained_source_duration = sum(seg.duration for seg in keep_segments)
+    return {
+        "video": video_path.name,
+        "doc": doc_path.name,
+        "audio_stream": audio_stream,
+        "output_speed": playback_speed,
+        "silence_detected": len(silences),
+        "long_pause_cuts": len(silence_cuts),
+        "matched_doc_units": alignment_stats["matched_doc_units"],
+        "matched_english_doc_units": english_alignment_stats["matched_doc_units"],
+        "repeat_segments_removed": removal_stats["repeat_segments"],
+        "filler_segments_removed": removal_stats["filler_segments"],
+        "transcript_segments": len(transcript_segments),
+        "word_spans": len(word_spans),
+        "keep_segments": len(keep_segments),
+        "english_doc_units": len(english_doc_units),
+        "original_duration": round(total_duration, 2),
+        "retained_source_duration": round(retained_source_duration, 2),
+        "final_duration": round(output_duration, 2),
+        "removed_source_duration": round(total_duration - retained_source_duration, 2),
+        "output_video": str(output_video),
+        "output_xml": str(output_xml),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", default=".")
+    parser.add_argument("--model", default="small")
+    parser.add_argument("--version", type=int, required=True)
+    parser.add_argument("--speed", type=float, default=OUTPUT_SPEED)
+    args = parser.parse_args()
+
+    root = Path(args.root).resolve()
+    source_doc = root / "SourceDoc"
+    source_video = root / "SourceVideo"
+    target_dir = root / "TargetVideo"
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    doc_map: dict[str, Path] = {}
+    for doc_path in sorted(source_doc.glob("*.docx")):
+        prefix = re.match(r"^(\d+)", doc_path.stem)
+        if prefix:
+            doc_map[prefix.group(1)] = doc_path
+
+    summaries = []
+    for video_path in sorted(source_video.glob("*")):
+        if video_path.suffix.lower() not in {".mov", ".mp4", ".mxf"}:
+            continue
+        prefix = re.match(r"^(\d+)", video_path.stem)
+        if not prefix or prefix.group(1) not in doc_map:
+            print(f"Skipping {video_path.name}: no matching docx found", file=sys.stderr)
+            continue
+        summaries.append(
+            process_one(
+                video_path,
+                doc_map[prefix.group(1)],
+                target_dir,
+                args.model,
+                args.version,
+                args.speed,
+            )
+        )
+
+    summary_path = target_dir / f"edit_summary_v{args.version}.json"
+    summary_path.write_text(json.dumps(summaries, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\nSaved summary to {summary_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

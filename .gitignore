@@ -1,0 +1,17 @@
+# 保留目录结构，但忽略素材与导出文件
+/__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+/SourceDoc/**
+!/SourceDoc/.gitkeep
+
+/TargetDoc/**
+!/TargetDoc/.gitkeep
+
+/SourceVideo/**
+!/SourceVideo/.gitkeep
+
+/TargetVideo/**
+!/TargetVideo/.gitkeep
