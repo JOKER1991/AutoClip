@@ -33,6 +33,10 @@ DOC_EXTENSIONS = (".docx", ".md")
 FALSE_START_MARKER_SCORE = 0.82
 FALSE_START_MIN_GAP_SECONDS = 3.0
 FALSE_START_MAX_GAP_SECONDS = 30.0
+SHORT_FALSE_START_MAX_GAP_SECONDS = 1.6
+PROTECTED_REPEAT_MAX_GAP_SECONDS = 2.5
+PROTECTED_FALSE_START_MIN_SCORE_GAIN = 0.03
+PROTECTED_FALSE_START_MAX_LEN_RATIO = 0.88
 DOC_GROUP_MAX_GAP_SECONDS = 10.0
 DOC_GROUP_MAX_DOC_JUMP = 3
 DOC_GROUP_MIN_AVG_SCORE = 0.50
@@ -615,6 +619,77 @@ def identify_segments_to_remove(
     return removed, stats
 
 
+def prune_protected_segments(
+    segments: list[Segment],
+    segment_matches: dict[int, tuple[int, float]],
+    protected_segments: set[int],
+) -> tuple[set[int], dict[str, int]]:
+    if not protected_segments:
+        return set(), {"repeat_segments": 0, "false_start_segments": 0}
+
+    kept = set(protected_segments)
+    stats = {"repeat_segments": 0, "false_start_segments": 0}
+    ordered = [seg for seg in segments if seg.index in protected_segments]
+    previous_kept: Segment | None = None
+
+    for seg in ordered:
+        if previous_kept is None:
+            previous_kept = seg
+            continue
+
+        if previous_kept.index not in kept:
+            previous_kept = seg
+            continue
+
+        previous_doc_idx, previous_score = segment_matches.get(previous_kept.index, (-1, 0.0))
+        doc_idx, score = segment_matches.get(seg.index, (-1, 0.0))
+        if doc_idx < 0 or doc_idx != previous_doc_idx:
+            previous_kept = seg
+            continue
+
+        gap = max(0.0, seg.start - previous_kept.end)
+        if gap > PROTECTED_REPEAT_MAX_GAP_SECONDS:
+            previous_kept = seg
+            continue
+
+        previous_norm = normalize_text(previous_kept.text)
+        norm = normalize_text(seg.text)
+        if not previous_norm or not norm:
+            previous_kept = seg
+            continue
+
+        if (
+            min(len(previous_norm), len(norm)) >= 6
+            and (
+                previous_norm == norm
+                or
+                similarity(previous_norm, norm) >= REPEAT_SIMILARITY
+                or previous_norm in norm
+                or norm in previous_norm
+            )
+        ):
+            kept.discard(seg.index)
+            stats["repeat_segments"] += 1
+            continue
+
+        if (
+            gap <= SHORT_FALSE_START_MAX_GAP_SECONDS
+            and score >= previous_score + PROTECTED_FALSE_START_MIN_SCORE_GAIN
+            and len(previous_norm) >= 4
+            and len(norm) >= 6
+            and len(previous_norm) <= len(norm) * PROTECTED_FALSE_START_MAX_LEN_RATIO
+            and similarity(previous_norm, norm) >= 0.35
+        ):
+            kept.discard(previous_kept.index)
+            stats["false_start_segments"] += 1
+            previous_kept = seg
+            continue
+
+        previous_kept = seg
+
+    return kept, stats
+
+
 def build_cut_ranges_from_silence(
     silences: list[tuple[float, float]],
     total_duration: float,
@@ -1020,10 +1095,16 @@ def process_one(
         segment_matches,
         false_start_segments,
     )
+    protected_segments, protected_cleanup_stats = prune_protected_segments(
+        transcript_segments,
+        segment_matches,
+        protected_segments,
+    )
     removed_segments, removal_stats = identify_segments_to_remove(transcript_segments, doc_sentences, protected_segments)
     removed_segments |= false_start_segments
-    removal_stats["repeat_segments"] += len(false_start_segments)
-    kept_segment_indexes = protected_segments
+    removal_stats["repeat_segments"] += len(false_start_segments) + protected_cleanup_stats["repeat_segments"]
+    false_start_segments_removed = len(false_start_segments) + protected_cleanup_stats["false_start_segments"]
+    kept_segment_indexes = protected_segments - removed_segments
     keep_segments = build_keep_segments_from_words(word_spans, kept_segment_indexes, total_duration)
     keep_segments = split_keep_segments_on_silence(keep_segments, silence_cuts, total_duration)
     english_keep_segments, english_alignment_stats = find_english_keep_segments(
@@ -1069,7 +1150,7 @@ def process_one(
         "matched_english_doc_units": english_alignment_stats["matched_doc_units"],
         "repeat_segments_removed": removal_stats["repeat_segments"],
         "filler_segments_removed": removal_stats["filler_segments"],
-        "false_start_segments_removed": len(false_start_segments),
+        "false_start_segments_removed": false_start_segments_removed,
         "transcript_segments": len(transcript_segments),
         "word_spans": len(word_spans),
         "keep_segments": len(keep_segments),
