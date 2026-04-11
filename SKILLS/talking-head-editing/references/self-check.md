@@ -20,7 +20,7 @@
 
 ## 第一轮：读摘要，先做快速风险判断
 
-先查看 `edit_summary_vN.json`，重点看：
+先查看 `edit_summary.json`，重点看：
 
 - `original_duration`
 - `retained_source_duration`

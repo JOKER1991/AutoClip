@@ -28,7 +28,7 @@ REPEAT_SIMILARITY = 0.84
 DOC_MATCH_SIMILARITY = 0.78
 ENGLISH_DOC_MATCH_SIMILARITY = 0.55
 MIN_REPEAT_TEXT_LEN = 10
-OUTPUT_SPEED = 1.20
+OUTPUT_SPEED = 1.0
 FILLER_NORMALIZED = {"你呀", "ok", "okay", "嗯", "啊", "呃", "哦", "哈"}
 MODEL_CACHE: dict[str, WhisperModel] = {}
 KEEP_RANGE_REFINEMENTS: dict[str, list[tuple[float, float, float | None, float | None]]] = {
@@ -679,6 +679,41 @@ def render_video(
     subprocess.run(cmd, check=True)
 
 
+def collect_output_versions(target_dir: Path, output_ids: list[str]) -> dict[int, list[Path]]:
+    patterns = [re.compile(rf"^{re.escape(output_id)}_edited_v(\d+)$", re.IGNORECASE) for output_id in output_ids]
+    versions: dict[int, list[Path]] = {}
+    for path in target_dir.iterdir():
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in {".mp4", ".xml"}:
+            continue
+        match = None
+        for pattern in patterns:
+            match = pattern.match(path.stem)
+            if match is not None:
+                break
+        if match is None:
+            continue
+        version = int(match.group(1))
+        versions.setdefault(version, []).append(path)
+    return versions
+
+
+def resolve_output_version(target_dir: Path, output_ids: list[str], forced_version: int | None = None) -> int:
+    existing_versions = collect_output_versions(target_dir, output_ids)
+    latest_version = max(existing_versions, default=0)
+
+    if forced_version is not None:
+        for path in existing_versions.get(forced_version, []):
+            path.unlink()
+        return forced_version
+
+    if latest_version > 0:
+        for path in existing_versions[latest_version]:
+            path.unlink()
+    return latest_version + 1
+
+
 def frame_count(seconds: float) -> int:
     return int(round(seconds * FPS))
 
@@ -809,8 +844,9 @@ def process_one(
     doc_path: Path,
     target_dir: Path,
     model_name: str,
-    version: int,
+    forced_version: int | None,
     playback_speed: float,
+    legacy_output_ids: list[str],
 ) -> dict:
     print(f"\n=== Processing {video_path.name} ===", flush=True)
     doc_text = read_docx_text(doc_path)
@@ -870,6 +906,7 @@ def process_one(
     keep_segments = merge_keep_segments(keep_segments, total_duration)
     keep_segments = apply_keep_refinements(video_path.stem, keep_segments, total_duration)
 
+    version = resolve_output_version(target_dir, [video_path.stem, *legacy_output_ids], forced_version)
     suffix = f"_v{version}"
     output_video = target_dir / f"{video_path.stem}_edited{suffix}.mp4"
     output_xml = target_dir / f"{video_path.stem}_edited{suffix}.xml"
@@ -892,6 +929,7 @@ def process_one(
     return {
         "video": video_path.name,
         "doc": doc_path.name,
+        "output_version": version,
         "audio_stream": audio_stream,
         "output_speed": playback_speed,
         "silence_detected": len(silences),
@@ -917,7 +955,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=".")
     parser.add_argument("--model", default="small")
-    parser.add_argument("--version", type=int, required=True)
+    parser.add_argument("--version", type=int, default=None)
     parser.add_argument("--speed", type=float, default=OUTPUT_SPEED)
     args = parser.parse_args()
 
@@ -949,10 +987,11 @@ def main() -> int:
                 args.model,
                 args.version,
                 args.speed,
+                [prefix.group(1)] if prefix.group(1) != video_path.stem else [],
             )
         )
 
-    summary_path = target_dir / f"edit_summary_v{args.version}.json"
+    summary_path = target_dir / "edit_summary.json"
     summary_path.write_text(json.dumps(summaries, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\nSaved summary to {summary_path}")
     return 0

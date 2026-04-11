@@ -18,4 +18,5 @@
 
 - 这里显示的是当前项目最相关的 3 个全局技能入口。
 - 当前项目专属规则仍然写在 `AGENTS.md` 中。
-- 如果需要查看总览技能，仍可通过 `I:\AIproject\.codex\skills\talking-head-post-production\SKILL.md` 打开。
+- 当前这个 `SKILLS.md` 就是工作区内的总览入口。
+- 如果需要查看具体规则，直接进入对应的 `SKILLS\talking-head-*` 目录即可。

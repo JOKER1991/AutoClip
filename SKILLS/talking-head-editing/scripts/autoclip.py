@@ -28,8 +28,10 @@ REPEAT_SIMILARITY = 0.84
 DOC_MATCH_SIMILARITY = 0.78
 ENGLISH_DOC_MATCH_SIMILARITY = 0.55
 MIN_REPEAT_TEXT_LEN = 10
-OUTPUT_SPEED = 1.20
+OUTPUT_SPEED = 1.0
 DOC_EXTENSIONS = (".docx", ".md")
+SUPPORTED_TIMELINE_FORMATS = ("xml", "otio", "aaf")
+TIMELINE_EXTENSIONS = {".xml", ".otio", ".otioz", ".edl", ".aaf"}
 FALSE_START_MARKER_SCORE = 0.82
 FALSE_START_MIN_GAP_SECONDS = 3.0
 FALSE_START_MAX_GAP_SECONDS = 30.0
@@ -102,6 +104,22 @@ def ffprobe_json(input_path: Path) -> dict:
             "-show_entries",
             "format=duration:stream=index,codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels:stream_tags=rotate",
             "-of",
+            "json",
+            str(input_path),
+        ]
+    )
+    return json.loads(result.stdout)
+
+
+def ffprobe_media_metadata(input_path: Path) -> dict:
+    result = run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-print_format",
             "json",
             str(input_path),
         ]
@@ -915,32 +933,221 @@ def render_video(
     subprocess.run(cmd, check=True)
 
 
-def remove_prior_version_outputs(target_dir: Path, output_id: str, current_version: int) -> None:
-    current_prefix = f"{output_id}_edited_v{current_version}"
-    for path in target_dir.glob(f"{output_id}_edited_v*"):
-        if path.suffix.lower() not in {".mp4", ".xml"}:
-            continue
-        if path.stem == current_prefix:
-            continue
+def collect_output_versions(target_dir: Path, output_ids: list[str]) -> dict[int, list[Path]]:
+    patterns = [re.compile(rf"^{re.escape(output_id)}_edited_v(\d+)$", re.IGNORECASE) for output_id in output_ids]
+    versions: dict[int, list[Path]] = {}
+    for path in target_dir.iterdir():
         if not path.is_file():
             continue
-        path.unlink()
+        if path.suffix.lower() not in {".mp4", *TIMELINE_EXTENSIONS}:
+            continue
+        match = None
+        for pattern in patterns:
+            match = pattern.match(path.stem)
+            if match is not None:
+                break
+        if match is None:
+            continue
+        version = int(match.group(1))
+        versions.setdefault(version, []).append(path)
+    return versions
 
 
-def frame_count(seconds: float) -> int:
-    return int(round(seconds * FPS))
+def resolve_output_version(target_dir: Path, output_ids: list[str], forced_version: int | None = None) -> int:
+    existing_versions = collect_output_versions(target_dir, output_ids)
+    latest_version = max(existing_versions, default=0)
+
+    if forced_version is not None:
+        for path in existing_versions.get(forced_version, []):
+            path.unlink()
+        return forced_version
+
+    if latest_version > 0:
+        for path in existing_versions[latest_version]:
+            path.unlink()
+    return latest_version + 1
+
+
+def frame_count_at_rate(seconds: float, rate: float) -> int:
+    return int(round(seconds * rate))
 
 
 def make_pathurl(path: Path) -> str:
-    quoted = urllib.parse.quote(path.resolve().as_posix())
-    return f"file:///{quoted}"
+    return path.resolve().as_uri()
 
 
-def append_rate(parent: ET.Element) -> ET.Element:
+def make_xml_pathurl(path: Path) -> str:
+    return str(path.resolve()).replace("\\", "/")
+
+
+def parse_frame_rate(raw_value: str | None) -> float:
+    if not raw_value or raw_value == "0/0":
+        return FPS
+    if "/" in raw_value:
+        numerator, denominator = raw_value.split("/", 1)
+        if float(denominator) == 0:
+            return FPS
+        return float(numerator) / float(denominator)
+    return float(raw_value)
+
+
+def remove_conflicting_timeline_outputs(target_dir: Path, output_stem: str, keep_suffix: str) -> None:
+    for extension in TIMELINE_EXTENSIONS:
+        if extension == keep_suffix:
+            continue
+        path = target_dir / f"{output_stem}{extension}"
+        if path.is_file():
+            path.unlink()
+
+
+def remove_unrequested_timeline_outputs(target_dir: Path, output_stem: str, requested_formats: list[str]) -> None:
+    requested_suffixes = {f".{timeline_format}" for timeline_format in requested_formats}
+    for extension in TIMELINE_EXTENSIONS:
+        if extension in requested_suffixes:
+            continue
+        path = target_dir / f"{output_stem}{extension}"
+        if path.is_file():
+            path.unlink()
+
+
+def normalize_timeline_formats(raw_value: str) -> list[str]:
+    formats: list[str] = []
+    seen: set[str] = set()
+    for item in raw_value.split(","):
+        timeline_format = item.strip().lower()
+        if not timeline_format:
+            continue
+        if timeline_format not in SUPPORTED_TIMELINE_FORMATS:
+            raise ValueError(f"Unsupported timeline format: {timeline_format}")
+        if timeline_format not in seen:
+            seen.add(timeline_format)
+            formats.append(timeline_format)
+    if not formats:
+        raise ValueError("At least one timeline format must be specified")
+    return formats
+
+
+def rational_time(value: int, rate: float) -> dict:
+    return {
+        "OTIO_SCHEMA": "RationalTime.1",
+        "rate": rate,
+        "value": value,
+    }
+
+
+def time_range(start_frames: int, duration_frames: int, rate: float) -> dict:
+    return {
+        "OTIO_SCHEMA": "TimeRange.1",
+        "duration": rational_time(duration_frames, rate),
+        "start_time": rational_time(start_frames, rate),
+    }
+
+
+def make_otio_effect(playback_speed: float) -> list[dict]:
+    if abs(playback_speed - 1.0) < 1e-6:
+        return []
+    return [
+        {
+            "OTIO_SCHEMA": "LinearTimeWarp.1",
+            "effect_name": "LinearTimeWarp",
+            "metadata": {},
+            "name": f"Speed {playback_speed:.3f}x",
+            "time_scalar": playback_speed,
+        }
+    ]
+
+
+def make_otio_clip(
+    clip_name: str,
+    source_video: Path,
+    source_duration: float,
+    segment: Segment,
+    frame_rate: float,
+    playback_speed: float,
+) -> dict:
+    presentation_duration_frames = frame_count_at_rate(segment.duration / playback_speed, frame_rate)
+    source_start_frames = frame_count_at_rate(segment.start, frame_rate)
+    source_duration_frames = frame_count_at_rate(source_duration, frame_rate)
+    media_reference = {
+        "OTIO_SCHEMA": "ExternalReference.1",
+        "available_range": time_range(0, source_duration_frames, frame_rate),
+        "metadata": {},
+        "name": source_video.name,
+        "target_url": make_pathurl(source_video),
+    }
+    return {
+        "OTIO_SCHEMA": "Clip.1",
+        "effects": make_otio_effect(playback_speed),
+        "markers": [],
+        "media_reference": media_reference,
+        "metadata": {},
+        "name": clip_name,
+        "source_range": time_range(source_start_frames, presentation_duration_frames, frame_rate),
+    }
+
+
+def xmeml_rate(frame_rate: float) -> tuple[str, str]:
+    rounded = int(round(frame_rate))
+    ntsc_rate = rounded * 1000 / 1001
+    ntsc = abs(frame_rate - ntsc_rate) < 0.01 and rounded in {24, 30, 60}
+    return str(rounded), "TRUE" if ntsc else "FALSE"
+
+
+def append_rate(parent: ET.Element, frame_rate: float) -> ET.Element:
     rate = ET.SubElement(parent, "rate")
-    ET.SubElement(rate, "timebase").text = "30"
-    ET.SubElement(rate, "ntsc").text = "TRUE"
+    timebase, ntsc = xmeml_rate(frame_rate)
+    ET.SubElement(rate, "timebase").text = timebase
+    ET.SubElement(rate, "ntsc").text = ntsc
     return rate
+
+
+def normalize_audio_depth(bits_per_sample: int | None) -> int:
+    if bits_per_sample in {8, 16}:
+        return bits_per_sample
+    return 16
+
+
+def append_audio_samplecharacteristics(parent: ET.Element, sample_rate: int, bits_per_sample: int) -> None:
+    ET.SubElement(parent, "depth").text = str(normalize_audio_depth(bits_per_sample))
+    ET.SubElement(parent, "samplerate").text = str(sample_rate)
+
+
+def append_audio_outputs(parent: ET.Element, channel_count: int) -> None:
+    outputs = ET.SubElement(parent, "outputs")
+    group = ET.SubElement(outputs, "group")
+    ET.SubElement(group, "index").text = "1"
+    ET.SubElement(group, "numchannels").text = str(channel_count)
+    ET.SubElement(group, "downmix").text = "0"
+    for channel_index in range(1, channel_count + 1):
+        channel = ET.SubElement(group, "channel")
+        ET.SubElement(channel, "index").text = str(channel_index)
+
+
+def append_audio_description(parent: ET.Element, channel_count: int) -> None:
+    ET.SubElement(parent, "channelcount").text = str(channel_count)
+    ET.SubElement(parent, "channeldescription").text = "mono" if channel_count == 1 else "stereo"
+    ET.SubElement(parent, "layout").text = "mono" if channel_count == 1 else "stereo"
+
+    labels = ["discrete"] if channel_count == 1 else ["left", "right"]
+    if channel_count > 2:
+        labels.extend(["discrete"] * (channel_count - 2))
+
+    for channel_index in range(channel_count):
+        audio_channel = ET.SubElement(parent, "audiochannel")
+        ET.SubElement(audio_channel, "channellabel").text = labels[channel_index]
+        ET.SubElement(audio_channel, "sourcechannel").text = str(channel_index + 1)
+
+
+def append_sourcetrack(parent: ET.Element, media_type: str, track_index: int) -> None:
+    sourcetrack = ET.SubElement(parent, "sourcetrack")
+    ET.SubElement(sourcetrack, "mediatype").text = media_type
+    ET.SubElement(sourcetrack, "trackindex").text = str(track_index)
+
+
+def append_link_refs(parent: ET.Element, clip_ids: list[str]) -> None:
+    for clip_id in clip_ids:
+        link = ET.SubElement(parent, "link")
+        ET.SubElement(link, "linkclipref").text = clip_id
 
 
 def append_speed_filter(clip: ET.Element, playback_speed: float, media_type: str) -> None:
@@ -977,22 +1184,25 @@ def write_xmeml(
     sequence_name: str,
     source_duration: float,
     keep_segments: list[Segment],
+    frame_rate: float,
     width: int,
     height: int,
-    playback_speed: float,
+    audio_sample_rate: int,
+    audio_channel_count: int,
+    audio_bits_per_sample: int,
 ) -> None:
-    sequence_duration = sum(frame_count(seg.duration / playback_speed) for seg in keep_segments)
+    sequence_duration = sum(frame_count_at_rate(seg.duration, frame_rate) for seg in keep_segments)
     root = ET.Element("xmeml", version="5")
     sequence = ET.SubElement(root, "sequence", id="sequence-1")
     ET.SubElement(sequence, "name").text = sequence_name
     ET.SubElement(sequence, "duration").text = str(sequence_duration)
-    append_rate(sequence)
+    append_rate(sequence, frame_rate)
 
     media = ET.SubElement(sequence, "media")
     video = ET.SubElement(media, "video")
     format_el = ET.SubElement(video, "format")
     sample = ET.SubElement(format_el, "samplecharacteristics")
-    append_rate(sample)
+    append_rate(sample, frame_rate)
     ET.SubElement(sample, "width").text = str(width)
     ET.SubElement(sample, "height").text = str(height)
     ET.SubElement(sample, "pixelaspectratio").text = "square"
@@ -1001,50 +1211,62 @@ def write_xmeml(
 
     source_file = ET.Element("file", id="file-1")
     ET.SubElement(source_file, "name").text = source_video.name
-    append_rate(source_file)
-    ET.SubElement(source_file, "duration").text = str(frame_count(source_duration))
-    ET.SubElement(source_file, "pathurl").text = make_pathurl(source_video)
+    append_rate(source_file, frame_rate)
+    ET.SubElement(source_file, "duration").text = str(frame_count_at_rate(source_duration, frame_rate))
+    ET.SubElement(source_file, "pathurl").text = make_xml_pathurl(source_video)
     src_media = ET.SubElement(source_file, "media")
     src_video = ET.SubElement(src_media, "video")
     src_video_sample = ET.SubElement(src_video, "samplecharacteristics")
-    append_rate(src_video_sample)
+    append_rate(src_video_sample, frame_rate)
     ET.SubElement(src_video_sample, "width").text = str(width)
     ET.SubElement(src_video_sample, "height").text = str(height)
     ET.SubElement(src_video_sample, "pixelaspectratio").text = "square"
     ET.SubElement(src_video_sample, "fielddominance").text = "none"
     src_audio = ET.SubElement(src_media, "audio")
-    append_rate(ET.SubElement(src_audio, "samplecharacteristics"))
+    ET.SubElement(src_audio, "duration").text = str(frame_count_at_rate(source_duration, frame_rate))
+    append_audio_description(src_audio, audio_channel_count)
+    src_audio_sample = ET.SubElement(src_audio, "samplecharacteristics")
+    append_audio_samplecharacteristics(src_audio_sample, audio_sample_rate, audio_bits_per_sample)
 
     timeline_start = 0
     for idx, seg in enumerate(keep_segments, start=1):
-        clip = ET.SubElement(track, "clipitem", id=f"clipitem-{idx}")
+        video_clip_id = f"clipitem-{idx}"
+        audio_clip_id = f"audioclipitem-{idx}"
+        clip = ET.SubElement(track, "clipitem", id=video_clip_id)
         ET.SubElement(clip, "name").text = source_video.stem
         ET.SubElement(clip, "enabled").text = "TRUE"
+        ET.SubElement(clip, "duration").text = str(frame_count_at_rate(source_duration, frame_rate))
         ET.SubElement(clip, "start").text = str(timeline_start)
-        segment_frames = frame_count(seg.duration / playback_speed)
+        segment_frames = frame_count_at_rate(seg.duration, frame_rate)
         ET.SubElement(clip, "end").text = str(timeline_start + segment_frames)
-        ET.SubElement(clip, "in").text = str(frame_count(seg.start))
-        ET.SubElement(clip, "out").text = str(frame_count(seg.end))
-        append_rate(clip)
+        ET.SubElement(clip, "in").text = str(frame_count_at_rate(seg.start, frame_rate))
+        ET.SubElement(clip, "out").text = str(frame_count_at_rate(seg.end, frame_rate))
+        append_rate(clip, frame_rate)
+        append_link_refs(clip, [video_clip_id, audio_clip_id])
         clip.append(ET.fromstring(ET.tostring(source_file, encoding="unicode")))
-        append_speed_filter(clip, playback_speed, "video")
+        append_sourcetrack(clip, "video", 1)
         timeline_start += segment_frames
 
     audio = ET.SubElement(media, "audio")
+    audio_format = ET.SubElement(audio, "format")
+    audio_sample = ET.SubElement(audio_format, "samplecharacteristics")
+    append_audio_samplecharacteristics(audio_sample, audio_sample_rate, audio_bits_per_sample)
+    append_audio_outputs(audio, audio_channel_count)
     audio_track = ET.SubElement(audio, "track")
     timeline_start = 0
     for idx, seg in enumerate(keep_segments, start=1):
         audio_clip = ET.SubElement(audio_track, "clipitem", id=f"audioclipitem-{idx}")
         ET.SubElement(audio_clip, "name").text = source_video.stem
         ET.SubElement(audio_clip, "enabled").text = "TRUE"
+        ET.SubElement(audio_clip, "duration").text = str(frame_count_at_rate(source_duration, frame_rate))
         ET.SubElement(audio_clip, "start").text = str(timeline_start)
-        segment_frames = frame_count(seg.duration / playback_speed)
+        segment_frames = frame_count_at_rate(seg.duration, frame_rate)
         ET.SubElement(audio_clip, "end").text = str(timeline_start + segment_frames)
-        ET.SubElement(audio_clip, "in").text = str(frame_count(seg.start))
-        ET.SubElement(audio_clip, "out").text = str(frame_count(seg.end))
-        append_rate(audio_clip)
+        ET.SubElement(audio_clip, "in").text = str(frame_count_at_rate(seg.start, frame_rate))
+        ET.SubElement(audio_clip, "out").text = str(frame_count_at_rate(seg.end, frame_rate))
+        append_rate(audio_clip, frame_rate)
         audio_clip.append(ET.fromstring(ET.tostring(source_file, encoding="unicode")))
-        append_speed_filter(audio_clip, playback_speed, "audio")
+        append_sourcetrack(audio_clip, "audio", 1)
         timeline_start += segment_frames
 
     tree = ET.ElementTree(root)
@@ -1052,14 +1274,123 @@ def write_xmeml(
     tree.write(xml_path, encoding="utf-8", xml_declaration=True)
 
 
+def write_otio(
+    otio_path: Path,
+    source_video: Path,
+    sequence_name: str,
+    source_duration: float,
+    keep_segments: list[Segment],
+    frame_rate: float,
+    playback_speed: float,
+) -> None:
+    clip_name = source_video.stem
+    video_track = {
+        "OTIO_SCHEMA": "Track.1",
+        "children": [
+            make_otio_clip(clip_name, source_video, source_duration, seg, frame_rate, playback_speed)
+            for seg in keep_segments
+        ],
+        "effects": [],
+        "kind": "Video",
+        "markers": [],
+        "metadata": {},
+        "name": "V1",
+        "source_range": None,
+    }
+    audio_track = {
+        "OTIO_SCHEMA": "Track.1",
+        "children": [
+            make_otio_clip(clip_name, source_video, source_duration, seg, frame_rate, playback_speed)
+            for seg in keep_segments
+        ],
+        "effects": [],
+        "kind": "Audio",
+        "markers": [],
+        "metadata": {},
+        "name": "A1",
+        "source_range": None,
+    }
+    payload = {
+        "OTIO_SCHEMA": "Timeline.1",
+        "global_start_time": rational_time(0, frame_rate),
+        "metadata": {},
+        "name": sequence_name,
+        "tracks": {
+            "OTIO_SCHEMA": "Stack.1",
+            "children": [video_track, audio_track],
+            "effects": [],
+            "markers": [],
+            "metadata": {},
+            "name": "tracks",
+            "source_range": None,
+        },
+    }
+    otio_path.write_text(json.dumps(payload, ensure_ascii=False, indent=4), encoding="utf-8")
+
+
+def write_aaf(
+    aaf_path: Path,
+    source_video: Path,
+    sequence_name: str,
+    keep_segments: list[Segment],
+    media_metadata: dict,
+) -> None:
+    import aaf2
+    from aaf2 import ama
+
+    if aaf_path.exists():
+        aaf_path.unlink()
+
+    with aaf2.open(aaf_path, "w") as aaf_file:
+        master_mob, _, _ = ama.create_media_link(aaf_file, str(source_video), media_metadata)
+
+        composition = aaf_file.create.CompositionMob()
+        composition.name = sequence_name
+        composition.usage = "Usage_TopLevel"
+        aaf_file.content.mobs.append(composition)
+
+        picture_slot = next((slot for slot in master_mob.slots if slot.media_kind == "Picture"), None)
+        sound_slots = [slot for slot in master_mob.slots if slot.media_kind == "Sound"]
+
+        if picture_slot is not None:
+            video_track = composition.create_picture_slot(edit_rate=picture_slot.edit_rate)
+            video_track.name = "V1"
+            for segment in keep_segments:
+                start = frame_count_at_rate(segment.start, float(picture_slot.edit_rate))
+                duration = frame_count_at_rate(segment.duration, float(picture_slot.edit_rate))
+                clip = master_mob.create_source_clip(
+                    slot_id=picture_slot.slot_id,
+                    start=start,
+                    length=duration,
+                    media_kind="picture",
+                )
+                video_track.segment.components.append(clip)
+
+        for channel_index, sound_slot in enumerate(sound_slots, start=1):
+            audio_track = composition.create_sound_slot(edit_rate=sound_slot.edit_rate)
+            audio_track.name = f"A{channel_index}"
+            audio_track["PhysicalTrackNumber"].value = channel_index
+            for segment in keep_segments:
+                start = frame_count_at_rate(segment.start, float(sound_slot.edit_rate))
+                duration = frame_count_at_rate(segment.duration, float(sound_slot.edit_rate))
+                clip = master_mob.create_source_clip(
+                    slot_id=sound_slot.slot_id,
+                    start=start,
+                    length=duration,
+                    media_kind="sound",
+                )
+                audio_track.segment.components.append(clip)
+
+
 def process_one(
     video_path: Path,
     doc_path: Path,
     target_dir: Path,
     model_name: str,
-    version: int,
+    forced_version: int | None,
     playback_speed: float,
-    output_id: str,
+    legacy_output_ids: list[str],
+    timeline_formats: list[str],
 ) -> dict:
     print(f"\n=== Processing {video_path.name} ===", flush=True)
     doc_text = read_doc_text(doc_path)
@@ -1071,9 +1402,16 @@ def process_one(
     video_stream = next(stream for stream in probe["streams"] if stream["codec_type"] == "video")
     width = int(video_stream["width"])
     height = int(video_stream["height"])
+    frame_rate = parse_frame_rate(video_stream.get("r_frame_rate"))
     rotate_value = video_stream.get("tags", {}).get("rotate")
 
     audio_stream = choose_audio_stream(video_path)
+    audio_stream_info = next(
+        stream for stream in probe["streams"] if stream["codec_type"] == "audio" and stream["index"] == audio_stream
+    )
+    audio_sample_rate = int(audio_stream_info.get("sample_rate") or 48000)
+    audio_channel_count = int(audio_stream_info.get("channels") or 2)
+    audio_bits_per_sample = normalize_audio_depth(int(audio_stream_info.get("bits_per_sample") or 16))
     print(f"Using audio stream {audio_stream} for {video_path.name}", flush=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1117,31 +1455,66 @@ def process_one(
     keep_segments = merge_keep_segments(keep_segments, total_duration)
     keep_segments = apply_keep_refinements(video_path.stem, keep_segments, total_duration)
 
-    remove_prior_version_outputs(target_dir, output_id, version)
+    output_id = video_path.stem
+    version_keys = [output_id, *legacy_output_ids]
+    version = resolve_output_version(target_dir, version_keys, forced_version)
+
+    source_media_metadata = ffprobe_media_metadata(video_path) if "aaf" in timeline_formats else None
 
     suffix = f"_v{version}"
     output_stem = f"{output_id}_edited{suffix}"
     output_video = target_dir / f"{output_stem}.mp4"
-    output_xml = target_dir / f"{output_stem}.xml"
     render_video(video_path, output_video, keep_segments, audio_stream, rotate_value, playback_speed)
     output_probe = ffprobe_json(output_video)
     output_stream = next(stream for stream in output_probe["streams"] if stream["codec_type"] == "video")
     output_duration = float(output_probe["format"]["duration"])
-    write_xmeml(
-        output_xml,
-        video_path,
-        output_stem,
-        total_duration,
-        keep_segments,
-        int(output_stream["width"]),
-        int(output_stream["height"]),
-        playback_speed,
-    )
+    output_timelines: dict[str, str] = {}
+    for timeline_format in timeline_formats:
+        output_timeline = target_dir / f"{output_stem}.{timeline_format}"
+        if timeline_format == "xml":
+            write_xmeml(
+                output_timeline,
+                video_path,
+                output_stem,
+                total_duration,
+                keep_segments,
+                frame_rate,
+                int(output_stream["width"]),
+                int(output_stream["height"]),
+                audio_sample_rate,
+                audio_channel_count,
+                audio_bits_per_sample,
+            )
+        elif timeline_format == "otio":
+            write_otio(
+                output_timeline,
+                video_path,
+                output_stem,
+                total_duration,
+                keep_segments,
+                frame_rate,
+                playback_speed,
+            )
+        elif timeline_format == "aaf":
+            if source_media_metadata is None:
+                raise ValueError("AAF export requires source media metadata")
+            write_aaf(
+                output_timeline,
+                video_path,
+                output_stem,
+                keep_segments,
+                source_media_metadata,
+            )
+        else:
+            raise ValueError(f"Unsupported timeline format: {timeline_format}")
+        output_timelines[timeline_format] = str(output_timeline)
+    remove_unrequested_timeline_outputs(target_dir, output_stem, timeline_formats)
 
     retained_source_duration = sum(seg.duration for seg in keep_segments)
     return {
         "video": video_path.name,
         "doc": doc_path.name,
+        "output_version": version,
         "audio_stream": audio_stream,
         "output_speed": playback_speed,
         "silence_detected": len(silences),
@@ -1159,8 +1532,10 @@ def process_one(
         "retained_source_duration": round(retained_source_duration, 2),
         "final_duration": round(output_duration, 2),
         "removed_source_duration": round(total_duration - retained_source_duration, 2),
+        "timeline_formats": timeline_formats,
+        "aaf_speed_matches_review": abs(playback_speed - 1.0) < 1e-6 if "aaf" in timeline_formats else None,
         "output_video": str(output_video),
-        "output_xml": str(output_xml),
+        "output_timelines": output_timelines,
     }
 
 
@@ -1171,9 +1546,14 @@ def main() -> int:
     parser.add_argument("--source-video-dir", default="SourceVideo")
     parser.add_argument("--target-dir", default="TargetVideo")
     parser.add_argument("--model", default="small")
-    parser.add_argument("--version", type=int, required=True)
+    parser.add_argument("--version", type=int, default=None)
     parser.add_argument("--speed", type=float, default=OUTPUT_SPEED)
+    parser.add_argument("--timeline-format", choices=SUPPORTED_TIMELINE_FORMATS, default=None)
+    parser.add_argument("--timeline-formats", default=None)
     args = parser.parse_args()
+    requested_timeline_formats = normalize_timeline_formats(
+        args.timeline_formats or args.timeline_format or "xml"
+    )
 
     root = Path(args.root).resolve()
     source_doc = root / args.source_doc_dir
@@ -1207,11 +1587,12 @@ def main() -> int:
                 args.model,
                 args.version,
                 args.speed,
-                canonical_id,
+                [canonical_id] if canonical_id != video_path.stem else [],
+                requested_timeline_formats,
             )
         )
 
-    summary_path = target_dir / f"edit_summary_v{args.version}.json"
+    summary_path = target_dir / "edit_summary.json"
     summary_path.write_text(json.dumps(summaries, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\nSaved summary to {summary_path}")
     return 0

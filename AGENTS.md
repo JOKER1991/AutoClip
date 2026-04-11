@@ -2,10 +2,10 @@
 
 本工作区涉及口播视频后期任务时，请按任务类型优先参考以下技能：
 
-- 剪辑：`I:\AIproject\.codex\skills\talking-head-editing\SKILL.md`
-- B-roll：`I:\AIproject\.codex\skills\talking-head-broll\SKILL.md`
-- 字幕：`I:\AIproject\.codex\skills\talking-head-subtitles\SKILL.md`
-- 总览入口：`I:\AIproject\.codex\skills\talking-head-post-production\SKILL.md`
+- 剪辑：`SKILLS\talking-head-editing\SKILL.md`
+- B-roll：`SKILLS\talking-head-broll\SKILL.md`
+- 字幕：`SKILLS\talking-head-subtitles\SKILL.md`
+- 总览入口：`SKILLS.md`
 
 ## 工作区约定
 
@@ -32,11 +32,10 @@
 
 ## 输出要求
 
-- 输出文件使用 `<编号>_edited_vN.*` 的版本命名方式。
-- 同一个视频按 skill 首次交付时，版本号必须从 `v1` 开始。
-- 如果同一个视频在交付前只是返工、自检重跑或覆盖修正，默认继续使用当前交付版本号，不因中间返工次数递增版本号。
-- 只有在该视频已经形成上一版正式交付后，再次新增一版对外交付结果时，版本号才递增为 `v2`、`v3` 等。
-- 每次为同一素材生成新版本前，默认先彻底删除该素材已过时的旧版本输出，不影响其他素材。
+- 输出文件使用 `<原视频文件名>_edited_vN.*` 的版本命名方式，其中“原视频文件名”指源视频去掉扩展名后的文件名。
+- 每个视频的首次正式交付版本号必须从 `v1` 开始。
+- 开始剪辑某个视频前，先根据该原视频文件名扫描 `TargetVideo` 中该视频上一版输出，并只删除该视频上一版的输出文件，不删除其他未执行视频的输出。
+- 新版本号必须先读取该视频上一版的版本号，再在其基础上递增 `+1`；如果该视频此前没有交付版本，则从 `v1` 开始。
 - XML 必须引用原始素材，而不是引用剪辑后导出的成片。
 - XML 必须包含每一段保留片段对应的原素材 `in` / `out` 点，方便在 DaVinci Resolve 或其他剪辑软件中继续精修。
-- 除非用户另有说明，审看成片默认以 `1.2x` 速度导出，XML 时间线也需要与该速度保持一致。
+- 除非用户另有说明，审看成片默认按原速度 `1.0x` 导出；若同时交付 XML 时间线，默认也应与原速度保持一致。
