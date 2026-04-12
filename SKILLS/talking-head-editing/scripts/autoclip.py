@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -30,8 +31,10 @@ ENGLISH_DOC_MATCH_SIMILARITY = 0.55
 MIN_REPEAT_TEXT_LEN = 10
 OUTPUT_SPEED = 1.0
 DOC_EXTENSIONS = (".docx", ".md")
-SUPPORTED_TIMELINE_FORMATS = ("xml", "otio", "aaf")
+SUPPORTED_TIMELINE_FORMATS = ("xml", "edl", "otio", "aaf")
 TIMELINE_EXTENSIONS = {".xml", ".otio", ".otioz", ".edl", ".aaf"}
+EDL_START_HANDLE_SECONDS = 0.0
+EDL_END_HANDLE_SECONDS = 0.0
 FALSE_START_MARKER_SCORE = 0.82
 FALSE_START_MIN_GAP_SECONDS = 3.0
 FALSE_START_MAX_GAP_SECONDS = 30.0
@@ -972,6 +975,66 @@ def frame_count_at_rate(seconds: float, rate: float) -> int:
     return int(round(seconds * rate))
 
 
+def floor_frame_count_at_rate(seconds: float, rate: float) -> int:
+    return int(math.floor(max(0.0, seconds) * rate + 1e-9))
+
+
+def ceil_frame_count_at_rate(seconds: float, rate: float) -> int:
+    return int(math.ceil(max(0.0, seconds) * rate - 1e-9))
+
+
+def edl_timebase(frame_rate: float) -> int:
+    for known_rate, timebase in [
+        (23.976, 24),
+        (24.0, 24),
+        (25.0, 25),
+        (29.97, 30),
+        (30.0, 30),
+        (50.0, 25),
+        (59.94, 30),
+        (60.0, 30),
+    ]:
+        if abs(frame_rate - known_rate) < 0.05:
+            return timebase
+    if frame_rate > 30.0:
+        return max(1, int(round(frame_rate / 2.0)))
+    return max(1, int(round(frame_rate)))
+
+
+def frames_to_edl_timecode(frame_count: int, timebase: int) -> str:
+    total_frames = max(0, frame_count)
+    hours, remainder = divmod(total_frames, timebase * 3600)
+    minutes, remainder = divmod(remainder, timebase * 60)
+    seconds, frames = divmod(remainder, timebase)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}:{frames:02d}"
+
+
+def edl_timecode_to_frames(timecode: str, timebase: int) -> int:
+    hours, minutes, seconds, frames = (int(part) for part in timecode.split(":"))
+    return (((hours * 60) + minutes) * 60 + seconds) * timebase + frames
+
+
+def resolve_source_start_timecode(probe: dict) -> str:
+    candidate_keys = ("timecode", "com.apple.quicktime.timecode")
+    format_tags = probe.get("format", {}).get("tags", {})
+    for key in candidate_keys:
+        value = format_tags.get(key)
+        if value:
+            return value
+    for stream in probe.get("streams", []):
+        tags = stream.get("tags", {})
+        for key in candidate_keys:
+            value = tags.get(key)
+            if value:
+                return value
+    return "01:00:00:00"
+
+
+def make_edl_reel_name(source_video: Path) -> str:
+    reel_name = source_video.stem.upper()
+    return (reel_name or "SOURCE")[:8]
+
+
 def make_pathurl(path: Path) -> str:
     return path.resolve().as_uri()
 
@@ -1274,6 +1337,57 @@ def write_xmeml(
     tree.write(xml_path, encoding="utf-8", xml_declaration=True)
 
 
+def write_edl(
+    edl_path: Path,
+    source_video: Path,
+    sequence_name: str,
+    keep_segments: list[Segment],
+    source_duration: float,
+    frame_rate: float,
+    playback_speed: float,
+    source_start_timecode: str,
+) -> None:
+    if abs(playback_speed - 1.0) > 1e-6:
+        raise ValueError("EDL export currently supports only 1.0x playback speed")
+
+    timebase = edl_timebase(frame_rate)
+    reel_name = make_edl_reel_name(source_video)
+    source_path = str(source_video.resolve()).replace("\\", "/")
+    source_start_frames = edl_timecode_to_frames(source_start_timecode, timebase)
+    record_start_frames = edl_timecode_to_frames("01:00:00:00", timebase)
+    source_total_frames = ceil_frame_count_at_rate(source_duration, timebase)
+    start_handle_frames = ceil_frame_count_at_rate(EDL_START_HANDLE_SECONDS, timebase)
+    end_handle_frames = ceil_frame_count_at_rate(EDL_END_HANDLE_SECONDS, timebase)
+    lines = [f"TITLE: {sequence_name}", "FCM: NON-DROP FRAME", ""]
+
+    timeline_start = 0
+    for idx, seg in enumerate(keep_segments, start=1):
+        source_in = source_start_frames + max(0, floor_frame_count_at_rate(seg.start, timebase) - start_handle_frames)
+        source_out = min(
+            source_start_frames + source_total_frames,
+            source_start_frames + ceil_frame_count_at_rate(seg.end, timebase) + end_handle_frames,
+        )
+        duration_frames = max(1, source_out - source_in)
+        source_out = source_in + duration_frames
+        record_in = record_start_frames + timeline_start
+        record_out = record_in + duration_frames
+
+        lines.append(
+            f"{idx:03d}  {reel_name:<8}  AA/V  C        "
+            f"{frames_to_edl_timecode(source_in, timebase)} "
+            f"{frames_to_edl_timecode(source_out, timebase)} "
+            f"{frames_to_edl_timecode(record_in, timebase)} "
+            f"{frames_to_edl_timecode(record_out, timebase)}"
+        )
+        lines.append(f"* FROM CLIP NAME: {source_video.name}")
+        lines.append(f"* SOURCE FILE: {source_video.name}")
+        lines.append(f"* SOURCE PATH: {source_path}")
+        lines.append("")
+        timeline_start += duration_frames
+
+    edl_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+
 def write_otio(
     otio_path: Path,
     source_video: Path,
@@ -1403,6 +1517,7 @@ def process_one(
     width = int(video_stream["width"])
     height = int(video_stream["height"])
     frame_rate = parse_frame_rate(video_stream.get("r_frame_rate"))
+    source_start_timecode = resolve_source_start_timecode(probe)
     rotate_value = video_stream.get("tags", {}).get("rotate")
 
     audio_stream = choose_audio_stream(video_path)
@@ -1471,7 +1586,18 @@ def process_one(
     output_timelines: dict[str, str] = {}
     for timeline_format in timeline_formats:
         output_timeline = target_dir / f"{output_stem}.{timeline_format}"
-        if timeline_format == "xml":
+        if timeline_format == "edl":
+            write_edl(
+                output_timeline,
+                video_path,
+                output_stem,
+                keep_segments,
+                total_duration,
+                frame_rate,
+                playback_speed,
+                source_start_timecode,
+            )
+        elif timeline_format == "xml":
             write_xmeml(
                 output_timeline,
                 video_path,
