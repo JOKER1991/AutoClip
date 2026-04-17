@@ -40,19 +40,38 @@ FALSE_START_MIN_GAP_SECONDS = 3.0
 FALSE_START_MAX_GAP_SECONDS = 30.0
 SHORT_FALSE_START_MAX_GAP_SECONDS = 1.6
 PROTECTED_REPEAT_MAX_GAP_SECONDS = 2.5
+PROTECTED_REPEAT_LOOKBACK_SECONDS = 18.0
 PROTECTED_FALSE_START_MIN_SCORE_GAIN = 0.03
 PROTECTED_FALSE_START_MAX_LEN_RATIO = 0.88
+INTRA_SEGMENT_RESTART_MIN_PREFIX_TOKENS = 3
+INTRA_SEGMENT_RESTART_MAX_PREFIX_TOKENS = 6
+INTRA_SEGMENT_RESTART_MIN_GAP_SECONDS = 0.35
+INTRA_SEGMENT_RESTART_MIN_EXTENSION_TOKENS = 2
 DOC_GROUP_MAX_GAP_SECONDS = 10.0
 DOC_GROUP_MAX_DOC_JUMP = 3
 DOC_GROUP_MIN_AVG_SCORE = 0.50
 DOC_GROUP_MIN_AVG_SCORE_WITH_ANCHOR = 0.40
 DOC_GROUP_MIN_AVG_SCORE_MULTI = 0.42
-FILLER_NORMALIZED = {"你呀", "ok", "okay", "嗯", "啊", "呃", "哦", "哈"}
+DOC_ALIGN_MIN_SCORE = 0.30
+DOC_ALIGN_MAX_SKIP = 14
+DOC_ALIGN_MAX_GROUP = 8
+FILLER_NORMALIZED = {"你呀", "ok", "okay", "ok啦", "ok了", "好了", "好啦", "嗯", "啊", "呃", "哦", "哈"}
 MODEL_CACHE: dict[str, WhisperModel] = {}
 KEEP_RANGE_REFINEMENTS: dict[str, list[tuple[float, float, float | None, float | None]]] = {
     "04": [
         (47.0, 50.5, 50.00, None),
-    ]
+    ],
+    "CP_03": [
+        (97.0, 109.0, None, 106.62),
+        (140.0, 166.0, None, 151.95),
+        (226.0, 232.0, None, 228.45),
+    ],
+    "CP_05": [
+        (32.7, 40.9, 32.97, None),
+        (96.3, 100.6, 96.65, None),
+        (169.2, 180.0, None, 176.38),
+        (182.5, 186.8, 182.84, None),
+    ],
 }
 
 
@@ -176,8 +195,52 @@ def extract_numeric_id_anywhere(stem: str) -> str | None:
     return normalize_numeric_id(match.group(1))
 
 
+def strip_doc_titles(text: str) -> str:
+    stripped = re.sub(r"《[^》]*》", "\n", text)
+    stripped = re.sub(r"【[^】]*】", "", stripped)
+    stripped = re.sub(r"\n{2,}", "\n", stripped)
+    return stripped
+
+
+def split_long_doc_clause(text: str) -> list[str]:
+    if len(normalize_text(text)) <= 28:
+        return [text]
+
+    parts = re.split(r"[，,、；;]\s*", text)
+    parts = [part.strip() for part in parts if part.strip()]
+    if len(parts) <= 1:
+        return [text]
+
+    merged: list[str] = []
+    buffer = parts[0]
+    for part in parts[1:]:
+        candidate = f"{buffer}，{part}"
+        if len(normalize_text(buffer)) < 12:
+            buffer = candidate
+            continue
+        if len(normalize_text(candidate)) <= 28:
+            buffer = candidate
+            continue
+        merged.append(buffer)
+        buffer = part
+    if buffer:
+        merged.append(buffer)
+    return merged
+
+
 def split_doc_sentences(text: str) -> list[str]:
-    chunks = re.split(r"[\n,，;；:：()（）]+|(?<=[\u3002\uff01\uff1f!?])\s*", text)
+    text = strip_doc_titles(text)
+    chunks: list[str] = []
+    for raw_line in text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        line_chunks = re.split(r"(?<=[\u3002\uff01\uff1f!?；;])\s*|[\n]+", line)
+        for line_chunk in line_chunks:
+            piece = line_chunk.strip()
+            if not piece:
+                continue
+            chunks.extend(split_long_doc_clause(piece))
     cleaned: list[str] = []
     for chunk in chunks:
         value = chunk.strip().strip('"').strip()
@@ -197,6 +260,7 @@ def normalize_text(text: str) -> str:
 
 
 def extract_english_doc_units(text: str) -> list[str]:
+    text = strip_doc_titles(text)
     block_units: list[str] = []
     inline_units: list[str] = []
     current_block: list[str] = []
@@ -598,13 +662,13 @@ def identify_segments_to_remove(
         norm = normalize_text(seg.text)
         doc_idx, doc_score = best_doc_match(seg.text, doc_sentences)
 
-        if seg.index in protected_segments:
-            recent_kept.append((seg.end, norm, doc_idx, doc_score))
-            continue
-
         if doc_score < 0.30 and norm in FILLER_NORMALIZED:
             removed.add(seg.index)
             stats["filler_segments"] += 1
+            continue
+
+        if seg.index in protected_segments:
+            recent_kept.append((seg.end, norm, doc_idx, doc_score))
             continue
 
         is_repeat = False
@@ -708,6 +772,58 @@ def prune_protected_segments(
 
         previous_kept = seg
 
+    recent_kept: list[tuple[Segment, str, int, float]] = []
+    for seg in ordered:
+        if seg.index not in kept:
+            continue
+
+        norm = normalize_text(seg.text)
+        doc_idx, score = segment_matches.get(seg.index, (-1, 0.0))
+        if not norm:
+            continue
+
+        removed_current = False
+        for previous_seg, previous_norm, previous_doc_idx, previous_score in reversed(recent_kept[-6:]):
+            if previous_seg.index not in kept:
+                continue
+            gap = max(0.0, seg.start - previous_seg.end)
+            if gap > PROTECTED_REPEAT_LOOKBACK_SECONDS:
+                continue
+
+            similar_text = (
+                min(len(previous_norm), len(norm)) >= 6
+                and (
+                    previous_norm == norm
+                    or similarity(previous_norm, norm) >= 0.72
+                    or previous_norm in norm
+                    or norm in previous_norm
+                )
+            )
+            if not similar_text:
+                continue
+
+            prefer_current = (
+                score >= previous_score + 0.05
+                or len(norm) >= int(len(previous_norm) * 1.15)
+                or (
+                    doc_idx >= 0
+                    and previous_doc_idx == doc_idx
+                    and score >= previous_score
+                    and gap <= 4.0
+                )
+            )
+            if prefer_current:
+                kept.discard(previous_seg.index)
+                stats["repeat_segments"] += 1
+            else:
+                kept.discard(seg.index)
+                stats["repeat_segments"] += 1
+                removed_current = True
+            break
+
+        if not removed_current:
+            recent_kept.append((seg, norm, doc_idx, score))
+
     return kept, stats
 
 
@@ -727,13 +843,66 @@ def build_cut_ranges_from_silence(
     return cuts
 
 
+def trim_words_for_intra_segment_restart(segment_words: list[WordSpan]) -> list[WordSpan]:
+    if len(segment_words) < INTRA_SEGMENT_RESTART_MIN_PREFIX_TOKENS * 2:
+        return segment_words
+
+    normalized_words = [normalize_text(word.text) for word in segment_words]
+    best_restart_index: int | None = None
+    best_prefix_tokens = 0
+
+    for later_start in range(1, len(segment_words) - INTRA_SEGMENT_RESTART_MIN_PREFIX_TOKENS + 1):
+        max_prefix_tokens = min(
+            INTRA_SEGMENT_RESTART_MAX_PREFIX_TOKENS,
+            later_start,
+            len(segment_words) - later_start,
+        )
+        for prefix_tokens in range(max_prefix_tokens, INTRA_SEGMENT_RESTART_MIN_PREFIX_TOKENS - 1, -1):
+            prefix_text = "".join(normalized_words[:prefix_tokens])
+            later_text = "".join(normalized_words[later_start : later_start + prefix_tokens])
+            if min(len(prefix_text), len(later_text)) < 3:
+                continue
+            if not (
+                prefix_text == later_text
+                or similarity(prefix_text, later_text) >= 0.82
+                or prefix_text in later_text
+                or later_text in prefix_text
+            ):
+                continue
+
+            prefix_end = segment_words[prefix_tokens - 1].end
+            if segment_words[later_start].start - prefix_end < INTRA_SEGMENT_RESTART_MIN_GAP_SECONDS:
+                continue
+            min_required_extension = max(INTRA_SEGMENT_RESTART_MIN_EXTENSION_TOKENS, prefix_tokens)
+            if len(segment_words) - later_start < prefix_tokens + min_required_extension:
+                continue
+
+            if prefix_tokens > best_prefix_tokens:
+                best_restart_index = later_start
+                best_prefix_tokens = prefix_tokens
+            break
+
+    if best_restart_index is None:
+        return segment_words
+    return segment_words[best_restart_index:]
+
+
 def build_keep_segments_from_words(
     words: list[WordSpan],
     kept_segment_indexes: set[int],
     total_duration: float,
     fallback_to_all: bool = True,
 ) -> list[Segment]:
-    kept_words = [word for word in words if word.segment_index in kept_segment_indexes]
+    words_by_segment: dict[int, list[WordSpan]] = {}
+    for word in words:
+        if word.segment_index in kept_segment_indexes:
+            words_by_segment.setdefault(word.segment_index, []).append(word)
+
+    kept_words: list[WordSpan] = []
+    for segment_index in sorted(words_by_segment):
+        segment_words = sorted(words_by_segment[segment_index], key=lambda word: (word.start, word.end))
+        kept_words.extend(trim_words_for_intra_segment_restart(segment_words))
+
     if not kept_words:
         if not fallback_to_all:
             return []
@@ -1543,11 +1712,26 @@ def process_one(
     silence_cuts = build_cut_ranges_from_silence(silences, total_duration)
     segment_matches = {seg.index: best_doc_match(seg.text, doc_sentences) for seg in transcript_segments}
     false_start_segments = detect_false_start_segments(transcript_segments, segment_matches)
-    protected_segments, alignment_stats = select_doc_aligned_segments(
+    conservative_protected_segments, conservative_alignment_stats = align_segments_to_doc(
+        transcript_segments,
+        doc_sentences,
+        min_score=DOC_ALIGN_MIN_SCORE,
+        max_skip=DOC_ALIGN_MAX_SKIP,
+        max_group=DOC_ALIGN_MAX_GROUP,
+        global_search=True,
+    )
+    grouped_protected_segments, grouped_alignment_stats = select_doc_aligned_segments(
         transcript_segments,
         segment_matches,
         false_start_segments,
     )
+    protected_segments = conservative_protected_segments | grouped_protected_segments
+    alignment_stats = {
+        "matched_doc_units": max(
+            conservative_alignment_stats["matched_doc_units"],
+            grouped_alignment_stats["matched_doc_units"],
+        )
+    }
     protected_segments, protected_cleanup_stats = prune_protected_segments(
         transcript_segments,
         segment_matches,
